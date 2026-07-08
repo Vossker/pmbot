@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""
+Telegram 双向私聊 bot —— 话题群版(服务化)
+
+配置不再写在代码里, 而是由 systemd 通过 EnvironmentFile 注入环境变量
+(配置文件位于 /opt/pmbot/pmbot.env, 请用 `pmbot` 管理命令修改):
+
+  PMBOT_TOKEN      BotFather 下发的 bot token
+  PMBOT_GROUP_ID   话题群 ID (-100 开头)
+  PMBOT_LOG_LEVEL  DEBUG / INFO / WARNING / ERROR, 默认 INFO
+
+依赖: python-telegram-bot >= 21
+"""
+
+import asyncio
+import logging
+import os
+import sqlite3
+import sys
+from pathlib import Path
+
+from telegram import Update
+from telegram.constants import ChatType, ParseMode
+from telegram.error import BadRequest, Forbidden
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+# ============ 从环境变量读取配置 ============
+TOKEN = os.environ.get("PMBOT_TOKEN", "").strip()
+try:
+    GROUP_ID = int(os.environ.get("PMBOT_GROUP_ID", "").strip() or "0")
+except ValueError:
+    GROUP_ID = 0
+LOG_LEVEL = os.environ.get("PMBOT_LOG_LEVEL", "INFO").strip().upper()
+
+# 数据库随脚本自身定位, 不依赖启动时的工作目录
+DB_PATH = str(Path(__file__).resolve().parent / "pmbot.db")
+# ===========================================
+
+logging.basicConfig(
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    level=getattr(logging, LOG_LEVEL, logging.INFO),
+)
+# httpx 在 INFO 级别会给每次 getUpdates 长轮询打一行日志, 非调试时压掉
+logging.getLogger("httpx").setLevel(
+    logging.INFO if LOG_LEVEL == "DEBUG" else logging.WARNING
+)
+log = logging.getLogger("pmbot")
+
+db = sqlite3.connect(DB_PATH)
+db.execute(
+    "CREATE TABLE IF NOT EXISTS topics ("
+    "user_id INTEGER PRIMARY KEY, thread_id INTEGER UNIQUE)"
+)
+db.commit()
+
+# 防止同一访客连发多条消息时并发创建多个话题
+_create_lock = asyncio.Lock()
+
+
+# ---------- 映射表读写 ----------
+
+def thread_of(user_id: int) -> int | None:
+    row = db.execute(
+        "SELECT thread_id FROM topics WHERE user_id=?", (user_id,)
+    ).fetchone()
+    return row[0] if row else None
+
+
+def user_of(thread_id: int) -> int | None:
+    row = db.execute(
+        "SELECT user_id FROM topics WHERE thread_id=?", (thread_id,)
+    ).fetchone()
+    return row[0] if row else None
+
+
+def save_mapping(user_id: int, thread_id: int) -> None:
+    db.execute("INSERT OR REPLACE INTO topics VALUES (?, ?)", (user_id, thread_id))
+    db.commit()
+
+
+def drop_mapping(user_id: int) -> None:
+    db.execute("DELETE FROM topics WHERE user_id=?", (user_id,))
+    db.commit()
+
+
+# ---------- 核心逻辑 ----------
+
+async def ensure_topic(user, bot) -> int:
+    """返回访客对应话题的 thread_id, 不存在则新建并发一张访客名片."""
+    async with _create_lock:
+        thread_id = thread_of(user.id)
+        if thread_id is not None:
+            return thread_id
+
+        name = (user.full_name or str(user.id))[:64]
+        topic = await bot.create_forum_topic(chat_id=GROUP_ID, name=name)
+        thread_id = topic.message_thread_id
+        save_mapping(user.id, thread_id)
+        log.info("为 %s(%d) 新建话题 thread_id=%d", name, user.id, thread_id)
+
+        username = f"@{user.username}" if user.username else "无用户名"
+        card = (
+            f"👤 <b>{user.full_name}</b>\n"
+            f"🆔 <code>{user.id}</code>\n"
+            f"🔗 {username}\n"
+            f"🌐 语言: {user.language_code or '未知'}"
+        )
+        await bot.send_message(
+            GROUP_ID, card, message_thread_id=thread_id, parse_mode=ParseMode.HTML
+        )
+        return thread_id
+
+
+async def from_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """访客私聊 -> 转发进群里对应话题."""
+    if GROUP_ID >= 0:
+        log.warning("收到访客消息但 PMBOT_GROUP_ID 未配置, 已忽略")
+        return
+
+    msg = update.message
+    user = update.effective_user
+
+    for attempt in (1, 2):
+        thread_id = await ensure_topic(user, context.bot)
+        try:
+            await msg.forward(chat_id=GROUP_ID, message_thread_id=thread_id)
+            return
+        except BadRequest as e:
+            # 话题被手动删除过: 清掉旧映射, 重建一次再试
+            if "thread not found" in str(e).lower() and attempt == 1:
+                log.warning("话题 %d 已不存在, 为 %d 重建", thread_id, user.id)
+                drop_mapping(user.id)
+                continue
+            log.exception("转发访客消息失败")
+            return
+
+
+async def from_group(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """群内话题下的消息 -> 转达给对应访客."""
+    msg = update.message
+    if not msg.is_topic_message or msg.message_thread_id is None:
+        return  # General 区或非话题消息, 忽略
+
+    target = user_of(msg.message_thread_id)
+    if target is None:
+        return  # 不是本 bot 管理的话题
+
+    try:
+        # copy 而非 forward: 访客看到的是 bot 发来的普通消息, 不暴露群和你的账号
+        await msg.copy(chat_id=target)
+    except Forbidden:
+        await msg.reply_text("⚠️ 发送失败: 对方已屏蔽或删除了 bot")
+    except BadRequest as e:
+        await msg.reply_text(f"⚠️ 发送失败: {e.message}")
+
+
+# ---------- 命令 ----------
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_chat.type == ChatType.PRIVATE:
+        await update.message.reply_text("你好，直接发消息即可，我会转达。")
+
+
+async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """在任意会话中返回 chat_id(以及所在话题的 thread_id), 用于初始配置."""
+    msg = update.message
+    text = f"chat_id: <code>{update.effective_chat.id}</code>"
+    if msg.message_thread_id is not None:
+        text += f"\nthread_id: <code>{msg.message_thread_id}</code>"
+    await msg.reply_text(text, parse_mode=ParseMode.HTML)
+
+
+# ---------- 入口 ----------
+
+def main() -> None:
+    if not TOKEN:
+        log.error("PMBOT_TOKEN 未配置。请运行 `pmbot` 命令完成配置后再启动。")
+        sys.exit(1)
+    if GROUP_ID >= 0:
+        log.warning(
+            "PMBOT_GROUP_ID 未配置: 访客消息暂不转发。"
+            "请把 bot 拉进话题群并提升为管理员, 在群里发 /id 获取群 ID, "
+            "然后用 `pmbot` 命令写入配置并重启。"
+        )
+
+    app = Application.builder().token(TOKEN).build()
+
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("id", cmd_id))
+
+    # 访客私聊 -> 群话题
+    app.add_handler(
+        MessageHandler(
+            filters.ChatType.PRIVATE
+            & filters.UpdateType.MESSAGE
+            & ~filters.COMMAND,
+            from_user,
+        )
+    )
+
+    # 群话题 -> 访客 (排除服务消息, 如"话题已创建"); 群 ID 配好后才挂载
+    if GROUP_ID < 0:
+        app.add_handler(
+            MessageHandler(
+                filters.Chat(GROUP_ID)
+                & filters.UpdateType.MESSAGE
+                & ~filters.COMMAND
+                & ~filters.StatusUpdate.ALL,
+                from_group,
+            )
+        )
+
+    log.info("bot 启动, 开始轮询… (日志级别: %s)", LOG_LEVEL)
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+if __name__ == "__main__":
+    main()
