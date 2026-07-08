@@ -13,6 +13,7 @@ Telegram 双向私聊 bot —— 话题群版(服务化)
 """
 
 import asyncio
+import html
 import logging
 import os
 import sqlite3
@@ -105,15 +106,20 @@ async def ensure_topic(user, bot) -> int:
         log.info("为 %s(%d) 新建话题 thread_id=%d", name, user.id, thread_id)
 
         username = f"@{user.username}" if user.username else "无用户名"
+        # full_name 由访客自定, 必须转义后才能进 HTML parse_mode
         card = (
-            f"👤 <b>{user.full_name}</b>\n"
+            f"👤 <b>{html.escape(user.full_name)}</b>\n"
             f"🆔 <code>{user.id}</code>\n"
             f"🔗 {username}\n"
             f"🌐 语言: {user.language_code or '未知'}"
         )
-        await bot.send_message(
-            GROUP_ID, card, message_thread_id=thread_id, parse_mode=ParseMode.HTML
-        )
+        try:
+            await bot.send_message(
+                GROUP_ID, card, message_thread_id=thread_id, parse_mode=ParseMode.HTML
+            )
+        except BadRequest:
+            # 名片只是辅助信息, 发送失败不应阻断该访客的消息转发
+            log.exception("发送访客名片失败 (话题已建, 转发不受影响)")
         return thread_id
 
 
@@ -127,17 +133,27 @@ async def from_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
 
     for attempt in (1, 2):
-        thread_id = await ensure_topic(user, context.bot)
         try:
+            thread_id = await ensure_topic(user, context.bot)
             await msg.forward(chat_id=GROUP_ID, message_thread_id=thread_id)
             return
         except BadRequest as e:
+            err = str(e).lower()
             # 话题被手动删除过: 清掉旧映射, 重建一次再试
-            if "thread not found" in str(e).lower() and attempt == 1:
-                log.warning("话题 %d 已不存在, 为 %d 重建", thread_id, user.id)
+            if "thread not found" in err and attempt == 1:
+                log.warning("访客 %d 的话题已不存在, 重建", user.id)
                 drop_mapping(user.id)
                 continue
+            if "not enough rights" in err:
+                log.error(
+                    "bot 权限不足, 无法创建话题或转发: "
+                    "请在话题群中将 bot 提升为管理员并勾选「管理话题」权限"
+                )
+                return
             log.exception("转发访客消息失败")
+            return
+        except Forbidden:
+            log.error("bot 已被移出话题群或被限制发言, 无法转发访客消息")
             return
 
 
@@ -176,6 +192,11 @@ async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await msg.reply_text(text, parse_mode=ParseMode.HTML)
 
 
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """兜底: 任何 handler 漏掉的异常都记进日志, 避免 PTB 的裸 traceback."""
+    log.error("处理更新时出现未捕获异常", exc_info=context.error)
+
+
 # ---------- 入口 ----------
 
 def main() -> None:
@@ -191,6 +212,7 @@ def main() -> None:
 
     app = Application.builder().token(TOKEN).build()
 
+    app.add_error_handler(on_error)
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("id", cmd_id))
 
