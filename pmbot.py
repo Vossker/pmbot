@@ -20,7 +20,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from telegram import Update
+from telegram import ReplyParameters, Update
 from telegram.constants import ChatMemberStatus, ChatType, ParseMode
 from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import (
@@ -102,10 +102,10 @@ def is_blocked(user_id: int) -> bool:
 
 
 def block_user(user_id: int) -> bool:
-    cursor = db.execute(
-        "INSERT OR IGNORE INTO blocked_users (user_id) VALUES (?)", (user_id,)
-    )
-    db.commit()
+    with db:
+        cursor = db.execute(
+            "INSERT OR IGNORE INTO blocked_users (user_id) VALUES (?)", (user_id,)
+        )
     return cursor.rowcount > 0
 
 
@@ -301,13 +301,28 @@ async def cmd_block(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if target is None:
         return
 
-    if block_user(target):
-        actor = update.effective_user
-        log.info("管理员 %s 拉黑访客 %d", actor.id if actor else "匿名", target)
-        text = f"🚫 已拉黑访客 {target}，后续消息将不再双向转发。"
+    try:
+        added = block_user(target)
+    except sqlite3.Error:
+        log.exception("保存访客 %d 的拉黑状态失败", target)
+        text = f"⚠️ 无法确认访客 {target} 的拉黑状态，请稍后重试。"
     else:
-        text = f"ℹ️ 访客 {target} 已在黑名单中。"
-    await update.effective_message.reply_text(text)
+        if added:
+            actor = update.effective_user
+            log.info("管理员 %s 拉黑访客 %d", actor.id if actor else "匿名", target)
+            text = f"✅ 已拉黑访客 {target}，双向转发已停止。"
+        else:
+            text = f"ℹ️ 访客 {target} 已在黑名单中，无需重复拉黑。"
+
+    # 在发起命令的位置回复管理员，即使命令已被删除也可发送回执。
+    msg = update.effective_message
+    await msg.reply_text(
+        text,
+        message_thread_id=msg.message_thread_id if msg.is_topic_message else None,
+        reply_parameters=ReplyParameters(
+            message_id=msg.message_id, allow_sending_without_reply=True
+        ),
+    )
 
 
 async def cmd_unblock(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

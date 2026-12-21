@@ -66,6 +66,9 @@ bash <(curl -Ls https://raw.githubusercontent.com/Vossker/pmbot/main/install.sh)
 | `/block`（别名 `/ban`） | 持久拉黑当前话题对应的访客，并停止该访客与话题之间的双向转发 |
 | `/unblock`（别名 `/unban`） | 解除当前访客的拉黑，恢复双向转发 |
 
+拉黑成功后，bot 会在你发送命令的位置回复「✅ 已拉黑访客 123456789，双向转发已停止。」
+重复拉黑会提示该访客已在黑名单中。回执在群内可见，bot 不会通知被拉黑的访客。
+
 两条命令也可在配置群内显式指定用户数字 ID，例如 `/block 123456789` 或
 `/unblock 123456789`；即使原访客话题已被删除，也能按 ID 解除拉黑。黑名单与访客映射
 一同保存在 `pmbot.db`，服务重启及执行 `pmbot update` 升级后均会保留。

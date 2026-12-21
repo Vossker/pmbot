@@ -66,6 +66,7 @@ def _telegram_stubs() -> dict[str, types.ModuleType]:
         pass
 
     telegram.Update = Update
+    telegram.ReplyParameters = SimpleNamespace
     constants.ChatMemberStatus = ChatMemberStatus
     constants.ChatType = ChatType
     constants.ParseMode = ParseMode
@@ -135,6 +136,7 @@ class PMBotTests(unittest.IsolatedAsyncioTestCase):
 
     def _topic_update(self, thread_id: int, sender_id: int):
         message = SimpleNamespace(
+            message_id=91,
             sender_chat=None,
             is_topic_message=True,
             message_thread_id=thread_id,
@@ -230,7 +232,13 @@ class PMBotTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(self.pmbot.is_blocked(user_id))
         get_chat_member.assert_awaited_once_with(GROUP_ID, admin_id)
-        self.assertIn("已拉黑", message.reply_text.await_args.args[0])
+        message.reply_text.assert_awaited_once()
+        receipt = message.reply_text.await_args
+        self.assertIn(f"已拉黑访客 {user_id}", receipt.args[0])
+        self.assertEqual(receipt.kwargs["message_thread_id"], thread_id)
+        reply = receipt.kwargs["reply_parameters"]
+        self.assertEqual(reply.message_id, message.message_id)
+        self.assertTrue(reply.allow_sending_without_reply)
 
         message.reply_text.reset_mock()
         get_chat_member.reset_mock()
@@ -239,6 +247,44 @@ class PMBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.pmbot.is_blocked(user_id))
         get_chat_member.assert_awaited_once_with(GROUP_ID, admin_id)
         self.assertIn("已解除", message.reply_text.await_args.args[0])
+
+    async def test_block_by_id_replies_in_general_even_on_repeat(self) -> None:
+        update, message = self._topic_update(3505, 9001)
+        message.is_topic_message = False
+        message.message_thread_id = None
+        self.pmbot.save_mapping(505, 3505)
+        bot = SimpleNamespace(send_message=AsyncMock())
+        bot.get_chat_member = AsyncMock(
+            return_value=SimpleNamespace(status="administrator")
+        )
+        context = SimpleNamespace(bot=bot, args=["505"])
+
+        for expected in ("已拉黑访客 505", "访客 505 已在黑名单中"):
+            message.reply_text.reset_mock()
+            await self.pmbot.cmd_block(update, context)
+            message.reply_text.assert_awaited_once()
+            receipt = message.reply_text.await_args
+            self.assertIn(expected, receipt.args[0])
+            self.assertIsNone(receipt.kwargs["message_thread_id"])
+        bot.send_message.assert_not_awaited()
+
+    async def test_failed_block_write_does_not_report_success(self) -> None:
+        self.pmbot.save_mapping(505, 3505)
+        update, message = self._topic_update(3505, 9001)
+        message.sender_chat = update.effective_chat
+        self.pmbot.db.execute("PRAGMA query_only = ON")
+        try:
+            with self.assertLogs("pmbot", level="ERROR"):
+                await self.pmbot.cmd_block(update, SimpleNamespace())
+        finally:
+            self.pmbot.db.execute("PRAGMA query_only = OFF")
+
+        self.assertFalse(self.pmbot.is_blocked(505))
+        message.reply_text.assert_awaited_once()
+        receipt = message.reply_text.await_args
+        self.assertIn("无法确认访客 505", receipt.args[0])
+        self.assertNotIn("已拉黑", receipt.args[0])
+        self.assertEqual(receipt.kwargs["message_thread_id"], 3505)
 
     async def test_non_admin_cannot_block_topic_visitor(self) -> None:
         user_id = 606
