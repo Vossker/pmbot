@@ -21,8 +21,8 @@ import sys
 from pathlib import Path
 
 from telegram import Update
-from telegram.constants import ChatType, ParseMode
-from telegram.error import BadRequest, Forbidden
+from telegram.constants import ChatMemberStatus, ChatType, ParseMode
+from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -58,6 +58,10 @@ db.execute(
     "CREATE TABLE IF NOT EXISTS topics ("
     "user_id INTEGER PRIMARY KEY, thread_id INTEGER UNIQUE)"
 )
+db.execute(
+    "CREATE TABLE IF NOT EXISTS blocked_users ("
+    "user_id INTEGER PRIMARY KEY)"
+)
 db.commit()
 
 # 防止同一访客连发多条消息时并发创建多个话题
@@ -88,6 +92,27 @@ def save_mapping(user_id: int, thread_id: int) -> None:
 def drop_mapping(user_id: int) -> None:
     db.execute("DELETE FROM topics WHERE user_id=?", (user_id,))
     db.commit()
+
+
+def is_blocked(user_id: int) -> bool:
+    row = db.execute(
+        "SELECT 1 FROM blocked_users WHERE user_id=?", (user_id,)
+    ).fetchone()
+    return row is not None
+
+
+def block_user(user_id: int) -> bool:
+    cursor = db.execute(
+        "INSERT OR IGNORE INTO blocked_users (user_id) VALUES (?)", (user_id,)
+    )
+    db.commit()
+    return cursor.rowcount > 0
+
+
+def unblock_user(user_id: int) -> bool:
+    cursor = db.execute("DELETE FROM blocked_users WHERE user_id=?", (user_id,))
+    db.commit()
+    return cursor.rowcount > 0
 
 
 # ---------- 核心逻辑 ----------
@@ -125,12 +150,16 @@ async def ensure_topic(user, bot) -> int:
 
 async def from_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """访客私聊 -> 转发进群里对应话题."""
+    msg = update.message
+    user = update.effective_user
+
+    if is_blocked(user.id):
+        log.debug("忽略已拉黑访客 %d 的消息", user.id)
+        return
+
     if GROUP_ID >= 0:
         log.warning("收到访客消息但 PMBOT_GROUP_ID 未配置, 已忽略")
         return
-
-    msg = update.message
-    user = update.effective_user
 
     for attempt in (1, 2):
         try:
@@ -166,6 +195,9 @@ async def from_group(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     target = user_of(msg.message_thread_id)
     if target is None:
         return  # 不是本 bot 管理的话题
+    if is_blocked(target):
+        await msg.reply_text("⚠️ 该访客已被拉黑，请先发送 /unblock 再回复。")
+        return
 
     try:
         # copy 而非 forward: 访客看到的是 bot 发来的普通消息, 不暴露群和你的账号
@@ -180,16 +212,121 @@ async def from_group(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat.type == ChatType.PRIVATE:
+        if is_blocked(update.effective_user.id):
+            return
         await update.message.reply_text("你好，直接发消息即可，我会转达。")
 
 
 async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """在任意会话中返回 chat_id(以及所在话题的 thread_id), 用于初始配置."""
+    if (
+        update.effective_chat.type == ChatType.PRIVATE
+        and is_blocked(update.effective_user.id)
+    ):
+        return
+
     msg = update.message
     text = f"chat_id: <code>{update.effective_chat.id}</code>"
     if msg.message_thread_id is not None:
         text += f"\nthread_id: <code>{msg.message_thread_id}</code>"
     await msg.reply_text(text, parse_mode=ParseMode.HTML)
+
+
+async def is_group_admin(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> bool:
+    """校验命令发送者是否为配置群管理员（兼容匿名管理员）."""
+    msg = update.effective_message
+    if msg.sender_chat is not None and msg.sender_chat.id == GROUP_ID:
+        return True
+
+    user = update.effective_user
+    if user is None:
+        return False
+    try:
+        member = await context.bot.get_chat_member(GROUP_ID, user.id)
+    except TelegramError:
+        log.exception("无法校验用户 %d 的群管理员身份", user.id)
+        return False
+    return member.status in (
+        ChatMemberStatus.OWNER,
+        ChatMemberStatus.ADMINISTRATOR,
+    )
+
+
+async def blacklist_command_target(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, command: str
+) -> int | None:
+    """解析黑名单命令的目标 user_id；位置、参数或权限不合法时回复并返回 None."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    if msg is None or chat is None or chat.id != GROUP_ID:
+        if msg is not None:
+            await msg.reply_text("⚠️ 请在已配置的话题群内使用此命令。")
+        return None
+
+    if not await is_group_admin(update, context):
+        await msg.reply_text("⚠️ 只有群管理员可以使用此命令。")
+        return None
+
+    args = getattr(context, "args", ()) or ()
+    if args:
+        if len(args) == 1:
+            try:
+                target = int(args[0])
+            except ValueError:
+                target = 0
+            if 0 < target <= 9_223_372_036_854_775_807:
+                return target
+        await msg.reply_text(f"⚠️ 用法：/{command} <用户数字 ID>")
+        return None
+
+    if not msg.is_topic_message or msg.message_thread_id is None:
+        await msg.reply_text(
+            f"⚠️ 请在访客话题内使用 /{command}，"
+            f"或发送 /{command} <用户数字 ID>。"
+        )
+        return None
+
+    target = user_of(msg.message_thread_id)
+    if target is None:
+        await msg.reply_text("⚠️ 当前话题不是本 bot 管理的访客话题。")
+        return None
+    return target
+
+
+async def cmd_block(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """拉黑当前访客话题或命令参数指定的访客."""
+    target = await blacklist_command_target(update, context, "block")
+    if target is None:
+        return
+
+    if block_user(target):
+        actor = update.effective_user
+        log.info("管理员 %s 拉黑访客 %d", actor.id if actor else "匿名", target)
+        text = f"🚫 已拉黑访客 {target}，后续消息将不再双向转发。"
+    else:
+        text = f"ℹ️ 访客 {target} 已在黑名单中。"
+    await update.effective_message.reply_text(text)
+
+
+async def cmd_unblock(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """解除当前访客话题或命令参数指定访客的黑名单状态."""
+    target = await blacklist_command_target(update, context, "unblock")
+    if target is None:
+        return
+
+    if unblock_user(target):
+        actor = update.effective_user
+        log.info(
+            "管理员 %s 解除访客 %d 的黑名单",
+            actor.id if actor else "匿名",
+            target,
+        )
+        text = f"✅ 已解除访客 {target} 的黑名单，可继续双向转发。"
+    else:
+        text = f"ℹ️ 访客 {target} 不在黑名单中。"
+    await update.effective_message.reply_text(text)
 
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -215,6 +352,19 @@ def main() -> None:
     app.add_error_handler(on_error)
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("id", cmd_id))
+
+    # 仅配置群的管理员可在访客话题内拉黑/解除拉黑；ban/unban 为兼容别名
+    if GROUP_ID < 0:
+        app.add_handler(
+            CommandHandler(
+                ("block", "ban"), cmd_block, filters=filters.Chat(GROUP_ID)
+            )
+        )
+        app.add_handler(
+            CommandHandler(
+                ("unblock", "unban"), cmd_unblock, filters=filters.Chat(GROUP_ID)
+            )
+        )
 
     # 访客私聊 -> 群话题
     app.add_handler(
