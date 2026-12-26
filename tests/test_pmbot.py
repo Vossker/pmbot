@@ -132,7 +132,151 @@ class PMBotTests(unittest.IsolatedAsyncioTestCase):
         self.pmbot.GROUP_ID = GROUP_ID
         self.pmbot.db.execute("DELETE FROM blocked_users")
         self.pmbot.db.execute("DELETE FROM topics")
+        self.pmbot.db.execute("DELETE FROM keywords")
         self.pmbot.db.commit()
+
+    def _visitor_update(self, user_id: int, text=None, caption=None):
+        message = SimpleNamespace(text=text, caption=caption, forward=AsyncMock())
+        user = SimpleNamespace(
+            id=user_id, full_name="Spam <b>Bot</b>", username="spammer"
+        )
+        update = SimpleNamespace(message=message, effective_user=user)
+        bot = SimpleNamespace(
+            delete_forum_topic=AsyncMock(), send_message=AsyncMock()
+        )
+        return update, message, SimpleNamespace(bot=bot), bot
+
+    def test_keyword_storage_normalizes_case(self) -> None:
+        self.assertTrue(self.pmbot.add_keyword("  ViP群 "))
+        self.assertFalse(self.pmbot.add_keyword("vip群"))
+        self.assertFalse(self.pmbot.add_keyword("   "))
+        self.assertEqual(self.pmbot.list_keywords(), ["vip群"])
+        self.assertTrue(self.pmbot.remove_keyword("VIP群"))
+        self.assertFalse(self.pmbot.remove_keyword("vip群"))
+        self.assertEqual(self.pmbot.list_keywords(), [])
+
+    def test_match_keyword_is_case_insensitive_substring(self) -> None:
+        self.assertIsNone(self.pmbot.match_keyword("加我 Telegram"))
+        self.pmbot.add_keyword("telegram")
+        self.assertEqual(self.pmbot.match_keyword("加我 TeleGram 号"), "telegram")
+        self.assertIsNone(self.pmbot.match_keyword("你好"))
+        self.assertIsNone(self.pmbot.match_keyword(""))
+
+    async def test_keyword_hit_blocks_and_deletes_existing_topic(self) -> None:
+        self.pmbot.add_keyword("兼职")
+        self.pmbot.save_mapping(111, 3111)
+        update, message, context, bot = self._visitor_update(111, text="日结兼职<点我>")
+        ensure_topic = AsyncMock()
+
+        with patch.object(self.pmbot, "ensure_topic", ensure_topic):
+            await self.pmbot.from_user(update, context)
+
+        self.assertTrue(self.pmbot.is_blocked(111))
+        bot.delete_forum_topic.assert_awaited_once_with(GROUP_ID, 3111)
+        self.assertIsNone(self.pmbot.thread_of(111))
+        ensure_topic.assert_not_awaited()
+        message.forward.assert_not_awaited()
+        bot.send_message.assert_awaited_once()
+        notice = bot.send_message.await_args
+        self.assertEqual(notice.args[0], GROUP_ID)
+        self.assertNotIn("message_thread_id", notice.kwargs)
+        self.assertIn("/unblock 111", notice.args[1])
+        self.assertIn("兼职", notice.args[1])
+        self.assertIn("Spam &lt;b&gt;Bot&lt;/b&gt;", notice.args[1])
+        self.assertIn("&lt;点我&gt;", notice.args[1])
+        self.assertNotIn("话题删除失败", notice.args[1])
+
+    async def test_keyword_hit_from_new_visitor_creates_no_topic(self) -> None:
+        self.pmbot.add_keyword("兼职")
+        update, message, context, bot = self._visitor_update(112, caption="高薪兼职")
+        ensure_topic = AsyncMock()
+
+        with patch.object(self.pmbot, "ensure_topic", ensure_topic):
+            await self.pmbot.from_user(update, context)
+
+        self.assertTrue(self.pmbot.is_blocked(112))
+        bot.delete_forum_topic.assert_not_awaited()
+        ensure_topic.assert_not_awaited()
+        message.forward.assert_not_awaited()
+        bot.send_message.assert_awaited_once()
+
+    async def test_keyword_hit_keeps_mapping_when_topic_delete_fails(self) -> None:
+        self.pmbot.add_keyword("兼职")
+        self.pmbot.save_mapping(113, 3113)
+        update, message, context, bot = self._visitor_update(113, text="兼职")
+        bot.delete_forum_topic.side_effect = self.pmbot.BadRequest(
+            "Not enough rights to delete the topic"
+        )
+
+        with self.assertLogs("pmbot", level="ERROR"):
+            await self.pmbot.from_user(update, context)
+
+        self.assertTrue(self.pmbot.is_blocked(113))
+        self.assertEqual(self.pmbot.thread_of(113), 3113)
+        message.forward.assert_not_awaited()
+        self.assertIn("话题删除失败", bot.send_message.await_args.args[1])
+
+    async def test_keyword_hit_drops_mapping_when_topic_already_gone(self) -> None:
+        self.pmbot.add_keyword("兼职")
+        self.pmbot.save_mapping(114, 3114)
+        update, _, context, bot = self._visitor_update(114, text="兼职")
+        bot.delete_forum_topic.side_effect = self.pmbot.BadRequest(
+            "Message thread not found"
+        )
+
+        await self.pmbot.from_user(update, context)
+
+        self.assertTrue(self.pmbot.is_blocked(114))
+        self.assertIsNone(self.pmbot.thread_of(114))
+        self.assertNotIn("话题删除失败", bot.send_message.await_args.args[1])
+
+    async def test_message_without_keyword_is_forwarded(self) -> None:
+        self.pmbot.add_keyword("兼职")
+        update, message, context, bot = self._visitor_update(115, text="你好")
+        ensure_topic = AsyncMock(return_value=3115)
+
+        with patch.object(self.pmbot, "ensure_topic", ensure_topic):
+            await self.pmbot.from_user(update, context)
+
+        self.assertFalse(self.pmbot.is_blocked(115))
+        message.forward.assert_awaited_once_with(
+            chat_id=GROUP_ID, message_thread_id=3115
+        )
+        bot.send_message.assert_not_awaited()
+
+    async def test_keyword_commands_require_admin(self) -> None:
+        update, message = self._topic_update(3505, 9002)
+        bot = SimpleNamespace(
+            get_chat_member=AsyncMock(return_value=SimpleNamespace(status="member"))
+        )
+        context = SimpleNamespace(bot=bot, args=["兼职"])
+
+        await self.pmbot.cmd_addkw(update, context)
+
+        self.assertEqual(self.pmbot.list_keywords(), [])
+        self.assertIn("只有群管理员", message.reply_text.await_args.args[0])
+
+    async def test_admin_manages_keywords_with_commands(self) -> None:
+        update, message = self._topic_update(3505, 9001)
+        bot = SimpleNamespace(
+            get_chat_member=AsyncMock(
+                return_value=SimpleNamespace(status="administrator")
+            )
+        )
+        context = SimpleNamespace(bot=bot, args=["Free", "USDT"])
+
+        await self.pmbot.cmd_addkw(update, context)
+        self.assertEqual(self.pmbot.list_keywords(), ["free usdt"])
+
+        await self.pmbot.cmd_listkw(update, context)
+        self.assertIn("free usdt", message.reply_text.await_args.args[0])
+
+        await self.pmbot.cmd_delkw(update, context)
+        self.assertEqual(self.pmbot.list_keywords(), [])
+
+        context.args = []
+        await self.pmbot.cmd_addkw(update, context)
+        self.assertIn("用法", message.reply_text.await_args.args[0])
 
     def _topic_update(self, thread_id: int, sender_id: int):
         message = SimpleNamespace(

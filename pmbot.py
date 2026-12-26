@@ -62,6 +62,7 @@ db.execute(
     "CREATE TABLE IF NOT EXISTS blocked_users ("
     "user_id INTEGER PRIMARY KEY)"
 )
+db.execute("CREATE TABLE IF NOT EXISTS keywords (word TEXT PRIMARY KEY)")
 db.commit()
 
 # 防止同一访客连发多条消息时并发创建多个话题
@@ -115,6 +116,47 @@ def unblock_user(user_id: int) -> bool:
     return cursor.rowcount > 0
 
 
+def normalize_keyword(word: str) -> str:
+    """关键词统一去首尾空白并 casefold, 匹配时不区分大小写."""
+    return word.strip().casefold()
+
+
+def add_keyword(word: str) -> bool:
+    word = normalize_keyword(word)
+    if not word:
+        return False
+    with db:
+        cursor = db.execute(
+            "INSERT OR IGNORE INTO keywords (word) VALUES (?)", (word,)
+        )
+    return cursor.rowcount > 0
+
+
+def remove_keyword(word: str) -> bool:
+    with db:
+        cursor = db.execute(
+            "DELETE FROM keywords WHERE word=?", (normalize_keyword(word),)
+        )
+    return cursor.rowcount > 0
+
+
+def list_keywords() -> list[str]:
+    return [
+        row[0] for row in db.execute("SELECT word FROM keywords ORDER BY word")
+    ]
+
+
+def match_keyword(text: str) -> str | None:
+    """返回 text 中命中的第一个关键词(子串匹配, 忽略大小写), 未命中返回 None."""
+    if not text:
+        return None
+    folded = text.casefold()
+    for word in list_keywords():
+        if word in folded:
+            return word
+    return None
+
+
 # ---------- 核心逻辑 ----------
 
 async def ensure_topic(user, bot) -> int:
@@ -148,6 +190,52 @@ async def ensure_topic(user, bot) -> int:
         return thread_id
 
 
+async def auto_block(user, msg, keyword: str, bot) -> None:
+    """访客消息命中关键词: 拉黑、删除其话题, 并在 General 区通知管理员."""
+    # 先拉黑: 后续任何一步失败, 该访客也已被挡住
+    block_user(user.id)
+    log.info("访客 %d 命中关键词 %r, 已自动拉黑", user.id, keyword)
+
+    topic_note = ""
+    thread_id = thread_of(user.id)
+    if thread_id is not None:
+        try:
+            await bot.delete_forum_topic(GROUP_ID, thread_id)
+        except TelegramError as e:
+            if "thread not found" in str(e).lower():
+                drop_mapping(user.id)  # 话题早已不在
+            else:
+                log.error(
+                    "删除访客 %d 的话题失败 (%s): "
+                    "请确认 bot 在话题群中拥有「删除消息」权限",
+                    user.id,
+                    e,
+                )
+                topic_note = "\n⚠️ 话题删除失败，请检查 bot 的「删除消息」权限后手动删除。"
+        else:
+            drop_mapping(user.id)
+
+    content = getattr(msg, "text", None) or getattr(msg, "caption", None) or ""
+    snippet = content[:200] + ("…" if len(content) > 200 else "")
+    username = f"@{user.username}" if user.username else "无用户名"
+    name = user.full_name or str(user.id)
+    notice = (
+        "🚫 <b>关键词自动拉黑</b>\n"
+        f"👤 {html.escape(name)}\n"
+        f"🆔 <code>{user.id}</code>\n"
+        f"🔗 {username}\n"
+        f"🔑 关键词: <code>{html.escape(keyword)}</code>\n"
+        f"💬 {html.escape(snippet)}"
+        f"{topic_note}\n\n"
+        f"误杀可发送 <code>/unblock {user.id}</code> 恢复。"
+    )
+    try:
+        # 不带 message_thread_id, 即发到 General 区
+        await bot.send_message(GROUP_ID, notice, parse_mode=ParseMode.HTML)
+    except TelegramError:
+        log.exception("发送自动拉黑通知失败 (访客 %d 已拉黑)", user.id)
+
+
 async def from_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """访客私聊 -> 转发进群里对应话题."""
     msg = update.message
@@ -159,6 +247,13 @@ async def from_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     if GROUP_ID >= 0:
         log.warning("收到访客消息但 PMBOT_GROUP_ID 未配置, 已忽略")
+        return
+
+    hit = match_keyword(
+        getattr(msg, "text", None) or getattr(msg, "caption", None) or ""
+    )
+    if hit:
+        await auto_block(user, msg, hit, context.bot)
         return
 
     for attempt in (1, 2):
@@ -254,20 +349,30 @@ async def is_group_admin(
     )
 
 
-async def blacklist_command_target(
-    update: Update, context: ContextTypes.DEFAULT_TYPE, command: str
-) -> int | None:
-    """解析黑名单命令的目标 user_id；位置、参数或权限不合法时回复并返回 None."""
+async def require_group_admin(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> bool:
+    """命令必须由管理员在配置群内发出；不满足时回复原因并返回 False."""
     msg = update.effective_message
     chat = update.effective_chat
     if msg is None or chat is None or chat.id != GROUP_ID:
         if msg is not None:
             await msg.reply_text("⚠️ 请在已配置的话题群内使用此命令。")
-        return None
+        return False
 
     if not await is_group_admin(update, context):
         await msg.reply_text("⚠️ 只有群管理员可以使用此命令。")
+        return False
+    return True
+
+
+async def blacklist_command_target(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, command: str
+) -> int | None:
+    """解析黑名单命令的目标 user_id；位置、参数或权限不合法时回复并返回 None."""
+    if not await require_group_admin(update, context):
         return None
+    msg = update.effective_message
 
     args = getattr(context, "args", ()) or ()
     if args:
@@ -344,6 +449,50 @@ async def cmd_unblock(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     await update.effective_message.reply_text(text)
 
 
+async def cmd_addkw(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """添加一个自动拉黑关键词."""
+    if not await require_group_admin(update, context):
+        return
+    msg = update.effective_message
+    word = normalize_keyword(" ".join(getattr(context, "args", None) or ()))
+    if not word:
+        await msg.reply_text("⚠️ 用法：/addkw <关键词>")
+        return
+    if add_keyword(word):
+        log.info("新增自动拉黑关键词 %r", word)
+        await msg.reply_text(f"✅ 已添加关键词：{word}")
+    else:
+        await msg.reply_text(f"ℹ️ 关键词已存在：{word}")
+
+
+async def cmd_delkw(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """删除一个自动拉黑关键词."""
+    if not await require_group_admin(update, context):
+        return
+    msg = update.effective_message
+    word = normalize_keyword(" ".join(getattr(context, "args", None) or ()))
+    if not word:
+        await msg.reply_text("⚠️ 用法：/delkw <关键词>")
+        return
+    if remove_keyword(word):
+        log.info("删除自动拉黑关键词 %r", word)
+        await msg.reply_text(f"✅ 已删除关键词：{word}")
+    else:
+        await msg.reply_text(f"ℹ️ 关键词不存在：{word}")
+
+
+async def cmd_listkw(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """列出全部自动拉黑关键词."""
+    if not await require_group_admin(update, context):
+        return
+    words = list_keywords()
+    if words:
+        text = f"🔑 自动拉黑关键词（{len(words)} 个）：\n" + "\n".join(words)
+    else:
+        text = "ℹ️ 尚未设置关键词，自动拉黑未启用。用 /addkw <关键词> 添加。"
+    await update.effective_message.reply_text(text)
+
+
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     """兜底: 任何 handler 漏掉的异常都记进日志, 避免 PTB 的裸 traceback."""
     log.error("处理更新时出现未捕获异常", exc_info=context.error)
@@ -380,6 +529,15 @@ def main() -> None:
                 ("unblock", "unban"), cmd_unblock, filters=filters.Chat(GROUP_ID)
             )
         )
+        # 自动拉黑关键词的增删查
+        for name, callback in (
+            ("addkw", cmd_addkw),
+            ("delkw", cmd_delkw),
+            ("listkw", cmd_listkw),
+        ):
+            app.add_handler(
+                CommandHandler(name, callback, filters=filters.Chat(GROUP_ID))
+            )
 
     # 访客私聊 -> 群话题
     app.add_handler(

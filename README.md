@@ -8,6 +8,7 @@ Telegram 双向私聊机器人（话题群版）。访客私聊 bot，消息自�
 - 🔁 **双向全类型转发**：文字、图片、语音、贴纸、文件均可双向传递；回复走 `copy` 而非 `forward`，不泄露你的账号与群
 - 💾 **持久化映射**：访客与话题的对应关系存于 SQLite，重启不丢；话题被手动删除后自动重建
 - 🚫 **访客拉黑**：管理员可在访客话题内持久拉黑或解除拉黑，拉黑期间停止该访客的双向转发
+- 🔑 **关键词自动拉黑**：访客消息命中关键词时自动拉黑并删除其话题，在 General 区留通知，误杀可一键恢复
 - 📥 **断线补发**：服务中断期间的访客消息由 Telegram 服务器暂存（上限 24 小时），恢复后自动补收
 - 🛡 **隐私路由**：按话题 ID 路由而非解析转发来源，访客开启「隐藏转发来源」也不影响回复
 - ⚙️ **一键安装 + 菜单管理**：`pmbot` 命令提供交互式配置（token 在线验证、群 ID 校验、日志级别）与服务管理
@@ -37,7 +38,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/Vossker/pmbot/main/install.sh)
 
 1. **创建 bot**：Telegram 中找 [@BotFather](https://t.me/BotFather) 发送 `/newbot`，获得 token
 2. **创建话题群**：新建一个**私有群**，在群设置中开启「话题 (Topics)」
-3. **授权 bot**：把 bot 拉进群，提升为**管理员**并勾选「管理话题」权限（必须，否则无法建话题，也收不到群内命令）
+3. **授权 bot**：把 bot 拉进群，提升为**管理员**并勾选「管理话题」权限（必须，否则无法建话题，也收不到群内命令）；如需使用关键词自动拉黑，再勾选「删除消息」权限（否则无法删除话题）
 4. **填 token**：运行 `pmbot`，菜单第 1 项输入 token（会现场调用 getMe 验证），启动服务
 5. **填群 ID**：在群里发送 `/id`，bot 会回复群的 chat_id（`-100` 开头），填入菜单第 2 项并重启
 
@@ -73,6 +74,32 @@ bash <(curl -Ls https://raw.githubusercontent.com/Vossker/pmbot/main/install.sh)
 `/unblock 123456789`；即使原访客话题已被删除，也能按 ID 解除拉黑。黑名单与访客映射
 一同保存在 `pmbot.db`，服务重启及执行 `pmbot update` 升级后均会保留。
 
+### 关键词自动拉黑
+
+以下命令仅限话题群管理员在话题群内使用（任意话题或 General 区均可），修改即时生效：
+
+| 命令 | 说明 |
+|---|---|
+| `/addkw <关键词>` | 添加关键词，可包含空格，例如 `/addkw free usdt` |
+| `/delkw <关键词>` | 删除关键词 |
+| `/listkw` | 列出全部关键词 |
+
+访客的消息文字或媒体说明（caption）中只要**包含**任一关键词（不区分大小写），bot 就会：
+
+1. 拉黑该访客，这条消息不转发
+2. 删除该访客的话题（新访客则不会创建话题）
+3. 在 General 区发一条通知，包含访客昵称、数字 ID、命中的关键词和消息前 200 字
+
+bot 不会通知被拉黑的访客。误杀时发送通知里给出的 `/unblock <ID>` 即可恢复，对方再次来信时会新建话题。
+
+注意：
+
+- 话题删除后，其中的历史消息一并消失且无法找回
+- 没有设置任何关键词时，本功能不生效
+- 关键词是子串匹配，过短的词容易误伤（例如 `vx` 会命中任何含这两个字母的消息）
+- 关键词对所有人生效，包括你自己用主账号私聊 bot 测试时
+- 若 bot 没有「删除消息」权限，访客仍会被拉黑，但话题需要手动删除，通知里会注明
+
 ## 配置文件
 
 配置位于 `/opt/pmbot/pmbot.env`（权限 `root:600`），由 systemd 以环境变量注入。建议通过 `pmbot` 菜单修改；手动编辑后需 `pmbot restart` 生效。
@@ -89,7 +116,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/Vossker/pmbot/main/install.sh)
 /opt/pmbot/
 ├── pmbot.py      # bot 主程序
 ├── pmbot.env     # 配置文件 (root:600)
-├── pmbot.db      # 访客映射与黑名单 (SQLite)
+├── pmbot.db      # 访客映射、黑名单与关键词 (SQLite)
 └── venv/         # Python 虚拟环境
 /usr/local/bin/pmbot                  # 管理脚本
 /etc/systemd/system/pmbot.service     # systemd unit
